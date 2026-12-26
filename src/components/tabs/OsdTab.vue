@@ -636,6 +636,7 @@ import { useFeaturePort } from "@/composables/ports/useFeaturePort";
 import { usePortConflicts } from "@/composables/ports/usePortConflicts";
 import { PORT_NONE } from "@/composables/ports/portNames";
 import { runTabLoad } from "@/composables/useTabLoad";
+import { registerTabSave, registerUnsavedChangesForComponent } from "@/js/unsaved_changes";
 
 // From API 1.49 both live on the OSD parameter group. The bit osd_uart sets in the synthesised
 // mask follows the display port device, and on MSP DisplayPort it is the shared MSP bit, so the
@@ -706,6 +707,7 @@ import { API_VERSION_1_48 } from "@/js/data_storage";
 import { useConnectionStore } from "@/stores/connection";
 
 const osdStore = useOsdStore();
+registerUnsavedChangesForComponent(() => portsOrConfigDirty.value);
 const fcStore = useFlightControllerStore();
 const connectionStore = useConnectionStore();
 const { hasBuildOption } = useBuildOptions();
@@ -734,7 +736,7 @@ const uploadProgress = ref(0);
 const uploadProgressLabel = ref("");
 const { isSaving, runSave } = useSaving();
 const { reboot } = useReboot();
-const { rebootAfterFontUpload } = useOsdFontUpload();
+const { uploadFontAndReboot } = useOsdFontUpload();
 const logoImageSizeParams = {
     logoWidthPx: FONT.constants.SIZES.CHAR_WIDTH * 24,
     logoHeightPx: FONT.constants.SIZES.CHAR_HEIGHT * 4,
@@ -1484,15 +1486,16 @@ async function refreshConfig() {
     analyticsChanges.value = {};
 }
 
-// Save OSD configuration to FC
-const persistConfig = (withReboot: boolean) =>
-    runSave(async () => {
-        // Warn before a pick that would take a port from another feature; a cancel here leaves the
-        // save untouched, before anything has been written to the FC.
-        if (!(await confirmPortConflicts())) {
-            return;
-        }
+// Save OSD configuration to FC. Resolves true once the save went through.
+const persistConfig = async (withReboot: boolean) => {
+    // Warn before a pick that would take a port from another feature; a cancel here leaves the
+    // save untouched, before anything has been written to the FC, and counts as not saved. The
+    // prompt is modal, so no second save can start while it is open.
+    if (!(await confirmPortConflicts())) {
+        return false;
+    }
 
+    return runSave(async () => {
         // Sync store state to the shared OSD.data bridge used by legacy helpers.
         osdStore.syncToLegacy();
 
@@ -1516,13 +1519,17 @@ const persistConfig = (withReboot: boolean) =>
             await reboot();
         }
     });
+};
 
 // A UART assignment only takes effect at serial init, so the port rows need a reboot to bite.
+// A cancelled or failed save does not reboot, so the tab stays open with the edits intact.
+// Resolves false then, so the unsaved-changes prompt keeps the user on the tab.
 const saveConfig = () => persistConfig(false);
 const saveAndRebootConfig = () => persistConfig(true);
 
 // The primary button does what its label says: with a port change pending it saves and reboots.
 const savePrimaryAction = () => (portSettingsChanged.value ? saveAndRebootConfig() : saveConfig());
+registerTabSave(() => savePrimaryAction());
 
 // Font Manager
 const fontCharacterUrls = computed(() => {
@@ -1680,21 +1687,22 @@ function confirmFontUpload() {
 }
 
 async function flashFont() {
-    if (connectionStore.connectLock) {
-        return;
-    }
+    await uploadFontAndReboot(uploadFont);
+}
 
-    connectionStore.connectLock = true;
-
+/** @param leaseHeld - false after a link drop during a wait */
+async function uploadFont(leaseHeld: () => boolean): Promise<boolean> {
     // Wait for any background load (avoid uploading a partially replaced font).
     // Give up if the selected preset is still not the loaded font.
     await fontPresetLoad;
+    if (!leaseHeld()) {
+        return false;
+    }
     const presetFont = fontTypes.value[selectedFontPreset.value];
     if (presetFont && FONT.data?.loaded_font_file !== presetFont.file) {
         console.error(`Font preset ${presetFont.file} is not loaded, cannot upload`);
         uploadProgressLabel.value = i18n.getMessage("osdSetupUploadingFontFailed");
-        connectionStore.connectLock = false;
-        return;
+        return false;
     }
 
     // If "User supplied font" is selected but no custom font file has been loaded yet,
@@ -1710,17 +1718,17 @@ async function flashFont() {
             updatePreviewBuffer();
         } catch (err) {
             console.error("User cancelled custom font selection or error occurred", err);
-            connectionStore.connectLock = false;
-            return; // Cancel the upload process
+            return false; // Cancel the upload process
+        }
+        // The file picker can stay open across a link drop.
+        if (!leaseHeld()) {
+            return false;
         }
     }
 
     // Warn before uploading a font (built-in or user supplied) that does not match the OSD's font mode.
-    if (FONT.isSmallFont() !== isFbOsdSmallFont.value) {
-        if (!confirmFontUpload()) {
-            connectionStore.connectLock = false;
-            return;
-        }
+    if (FONT.isSmallFont() !== isFbOsdSmallFont.value && !confirmFontUpload()) {
+        return false;
     }
 
     uploadProgress.value = 0;
@@ -1743,15 +1751,14 @@ async function flashFont() {
         uploadProgressLabel.value = i18n.getMessage("osdSetupUploadingFontEnd", {
             length: FONT.requireData().characters.length,
         });
-        // Close the dialog before rebooting so the user isn't left with
+        // Close the dialog before the caller reboots, so the user isn't left with
         // a stale modal over a disconnected UI.
         closeFontManager();
-        rebootAfterFontUpload();
+        return true;
     } catch (err) {
         console.error("Font upload failed:", err);
         uploadProgressLabel.value = i18n.getMessage("osdSetupUploadingFontFailed");
-    } finally {
-        connectionStore.connectLock = false;
+        return false;
     }
 }
 

@@ -1,5 +1,5 @@
 <template>
-    <UModal v-model:open="open" :title="$t('tabOptions')" :ui="{ content: 'max-w-4xl h-full' }">
+    <UModal v-model:open="open" :title="$t('tabOptions')" :ui="{ content: 'w-[calc(100%-2rem)] max-w-4xl h-full' }">
         <template #body>
             <div class="flex flex-col gap-4">
                 <UiBox>
@@ -33,6 +33,20 @@
                 </UiBox>
 
                 <UiBox :title="$t('languageAndAppearanceSettings')">
+                    <SettingRow :label="$t('displayUnits')" :help="$t('displayUnitsHelp')">
+                        <USelect
+                            :model-value="unitSystem"
+                            :items="[
+                                { label: $t('displayUnitsMetric'), value: 'metric' },
+                                { label: $t('displayUnitsImperial'), value: 'imperial' },
+                                { label: $t('displayUnitsBritish'), value: 'british' },
+                            ]"
+                            :aria-label="$t('displayUnits')"
+                            class="min-w-40"
+                            :ui="{ content: 'z-3002' }"
+                            @update:model-value="setUnitSystem"
+                        />
+                    </SettingRow>
                     <SettingRow :label="$t('useLegacyRenderingModel')">
                         <USwitch v-model="settings.useLegacyRenderingModel" size="sm" />
                     </SettingRow>
@@ -153,10 +167,11 @@
 <script setup lang="ts">
 import { computed, onUnmounted, reactive, watch } from "vue";
 import { useDialog } from "@/composables/useDialog";
+import { useDisplayUnits } from "@/composables/useDisplayUnits";
 import { get as getConfig, set as setConfig } from "../../js/ConfigStorage";
 import { applyUiScale, sanitizeUiScale, DEFAULT_UI_SCALE, MIN_UI_SCALE, MAX_UI_SCALE } from "../../js/UiScale";
 import { i18n } from "../../js/localization";
-import DeviceHandler from "../../js/device_handler";
+import { useDevicesStore } from "../../stores/devices";
 import CliAutoComplete from "../../js/CliAutoComplete";
 import DarkTheme, { setDarkTheme } from "../../js/DarkTheme";
 import { checkSetupAnalytics } from "../../js/Analytics";
@@ -173,6 +188,7 @@ const props = defineProps({
 const emit = defineEmits(["update:modelValue"]);
 
 const dialog = useDialog();
+const { unitSystem, setUnitSystem } = useDisplayUnits();
 
 const open = computed({
     get: () => props.modelValue,
@@ -265,16 +281,14 @@ watch(
 watch(
     () => settings.showManualMode,
     (value) => {
-        setConfig({ showManualMode: value });
-        DeviceHandler.setShowManualMode(value);
+        useDevicesStore().setShowManualMode(value);
     },
 );
 
 watch(
     () => settings.showVirtualMode,
     (value) => {
-        setConfig({ showVirtualMode: value });
-        DeviceHandler.setShowVirtualMode(value);
+        useDevicesStore().setShowVirtualMode(value);
     },
 );
 
@@ -340,8 +354,7 @@ watch(
 watch(
     () => settings.showAllSerialDevices,
     (value) => {
-        setConfig({ showAllSerialDevices: value });
-        DeviceHandler.setShowAllSerialDevices(value);
+        useDevicesStore().setShowAllSerialDevices(value);
     },
 );
 

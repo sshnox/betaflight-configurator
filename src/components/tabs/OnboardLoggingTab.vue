@@ -335,6 +335,7 @@ import {
     SdcardState,
 } from "../../composables/onboardLogging/useOnboardLoggingData";
 import { useOnboardLoggingSave } from "../../composables/onboardLogging/useOnboardLoggingSave";
+import { registerTabSave } from "@/js/unsaved_changes";
 
 const BLOCK_SIZE = 4096;
 
@@ -639,18 +640,19 @@ export default defineComponent({
             debugFieldsEnabled.value.splice(index, 1, value);
         }
 
-        function saveSettings() {
+        async function saveSettings() {
             if (!fcStore.blackbox?.supported) {
                 return;
             }
 
-            return runSave(async () => {
-                // Warn before a pick that would take a port from another feature; a cancel here
-                // leaves the save untouched, before anything has been written to the FC.
-                if (!(await confirmPortConflicts())) {
-                    return;
-                }
+            // Warn before a pick that would take a port from another feature; a cancel here
+            // leaves the save untouched, before anything has been written to the FC, and counts
+            // as not saved.
+            if (!(await confirmPortConflicts())) {
+                return false;
+            }
 
+            return runSave(async () => {
                 const savedSnapshot = takeSnapshot();
 
                 fcStore.blackbox.blackboxSampleRate = blackboxRate.value;
@@ -677,6 +679,7 @@ export default defineComponent({
                 markClean(savedSnapshot);
             });
         }
+        registerTabSave(() => saveSettings());
 
         function askToEraseFlash() {
             if (dataflashUsedSize.value === 0) {

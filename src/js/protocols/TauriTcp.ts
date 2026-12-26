@@ -22,6 +22,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { bracketHost, unbracketHost } from "../utils/host";
+import { SerialTransport, NO_CAPABILITIES, type TransportCapabilities } from "./SerialTransport";
 
 /** A port entry as this transport lists it; a TCP endpoint has no USB identity. */
 export interface TauriTcpDevice {
@@ -46,21 +47,41 @@ export interface TauriTcpSendResult {
     bytesSent: number;
 }
 
+export interface TauriTcpOptions {
+    /** Names the native connection, so several can be open at once. Defaults to "main". */
+    link?: string;
+    /** Browse for bridges over mDNS. Defaults to true. */
+    monitorDevices?: boolean;
+}
+
+/** `tcp-data` as tcp.rs emits it. */
+interface TcpDataPayload {
+    link: string;
+    data: number[];
+}
+
+/** `tcp-closed` as tcp.rs emits it. */
+interface TcpClosedPayload {
+    link: string;
+}
+
 /**
  * Raw TCP transport for the Tauri desktop shell.
  *
  * The webview has no raw-socket API and the Betaflight bridge speaks plain TCP
  * (port 5761, not WebSocket), so this drives the Rust `tcp_*` commands and
- * receives bytes via the `tcp-data` / `tcp-closed` events.
+ * receives bytes via the `tcp-data` / `tcp-closed` events. Each instance owns
+ * one named link, so several instances can hold independent sockets.
  */
-class TauriTcp extends EventTarget {
-    connected: boolean;
+class TauriTcp extends SerialTransport {
+    readonly capabilities: TransportCapabilities = {
+        ...NO_CAPABILITIES,
+        rawTcp: true,
+    };
+
+    readonly link: string;
     // Never written by this transport; kept for parity with the other protocols.
     connectionInfo: null;
-    bitrate: number;
-    bytesSent: number;
-    bytesReceived: number;
-    failed: number;
     logHead: string;
     address: string;
     _unlisten: UnlistenFn[];
@@ -68,16 +89,12 @@ class TauriTcp extends EventTarget {
     deviceMonitorInterval: ReturnType<typeof setInterval> | null;
     deviceCheckInFlight: boolean;
 
-    constructor() {
+    constructor(options: TauriTcpOptions = {}) {
         super();
 
-        this.connected = false;
-        this.connectionInfo = null;
+        this.link = options.link ?? "main";
 
-        this.bitrate = 0;
-        this.bytesSent = 0;
-        this.bytesReceived = 0;
-        this.failed = 0;
+        this.connectionInfo = null;
 
         this.logHead = "[TCP]";
 
@@ -92,11 +109,9 @@ class TauriTcp extends EventTarget {
 
         this.connect = this.connect.bind(this);
 
-        this.startDeviceMonitoring();
-    }
-
-    handleReceiveBytes(info: { detail: { byteLength: number } }): void {
-        this.bytesReceived += info.detail.byteLength;
+        if (options.monitorDevices ?? true) {
+            this.startDeviceMonitoring();
+        }
     }
 
     handleDisconnect(): void {
@@ -123,10 +138,6 @@ class TauriTcp extends EventTarget {
     createPort(url: string): TauriTcpDevice {
         this.address = url;
         return this._portInfo(url);
-    }
-
-    getConnectedDevice(): TauriTcpDevice {
-        return this._portInfo(this.address);
     }
 
     /**
@@ -216,40 +227,49 @@ class TauriTcp extends EventTarget {
             // otherwise reconnects leak listeners and duplicate receive/disconnect handling.
             await this._teardownListeners();
 
-            const dataUnlisten = await listen<number[]>("tcp-data", (event) => {
-                const bytes = new Uint8Array(event.payload);
-                this.handleReceiveBytes({ detail: bytes });
-                this.dispatchEvent(new CustomEvent<Uint8Array>("receive", { detail: bytes }));
+            const dataUnlisten = await listen<TcpDataPayload>("tcp-data", (event) => {
+                if (event.payload.link !== this.link) {
+                    return;
+                }
+                const bytes = new Uint8Array(event.payload.data);
+                this.emitReceive(bytes);
             });
-            const closedUnlisten = await listen("tcp-closed", () => {
+            const closedUnlisten = await listen<TcpClosedPayload>("tcp-closed", (event) => {
+                if (event.payload.link !== this.link) {
+                    return;
+                }
                 this.handleDisconnect();
             });
             this._unlisten = [dataUnlisten, closedUnlisten];
 
-            await invoke("tcp_connect", { ip: host, port });
+            await invoke("tcp_connect", { link: this.link, ip: host, port });
 
             // Keep the canonical tcp:// URL so path-based protocol detection still matches.
             // An IPv6 host gets its brackets again, because a URL needs them.
             this.address = `tcp://${bracketHost(host)}:${port}`;
+            // The id is the path as the caller gave it, which is how the device lists know it.
+            this.connectionId = path;
             this.connected = true;
             this.dispatchEvent(new CustomEvent<TauriTcpConnectDetail>("connect", { detail: this.address }));
             return true;
         } catch (e) {
             console.error(`${this.logHead}Failed to connect to socket: ${e}`);
             this.connected = false;
+            this.connectionId = null;
             await this._teardownListeners();
             this.dispatchEvent(new CustomEvent<TauriTcpConnectDetail>("connect", { detail: false }));
             return false;
         }
     }
 
-    async disconnect(): Promise<boolean> {
+    protected async closeLink(): Promise<boolean> {
         this.connected = false;
+        this.connectionId = null;
         this.bytesReceived = 0;
         this.bytesSent = 0;
 
         try {
-            await invoke("tcp_disconnect");
+            await invoke("tcp_disconnect", { link: this.link });
             await this._teardownListeners();
             this.dispatchEvent(new CustomEvent("disconnect", { detail: true }));
             return true;
@@ -269,7 +289,7 @@ class TauriTcp extends EventTarget {
         if (this.connected) {
             const bytes = new Uint8Array(data);
             try {
-                await invoke("tcp_send", { data: Array.from(bytes) });
+                await invoke("tcp_send", { link: this.link, data: Array.from(bytes) });
                 actualBytesSent = bytes.byteLength;
                 this.bytesSent += actualBytesSent;
                 if (cb) {

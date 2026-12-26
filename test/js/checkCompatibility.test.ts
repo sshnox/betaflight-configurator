@@ -126,34 +126,6 @@ describe("isTauriMacOS", () => {
     });
 });
 
-describe("checkBluetoothSupport", () => {
-    it("reports support on Tauri macOS, which has native BLE", async () => {
-        for (const [ua, extra] of [
-            [UA.mac, { platform: "macOS" }],
-            // The real WKWebView shell: no userAgentData at all.
-            [UA.mac, { legacyPlatform: "MacIntel" }],
-        ] as const) {
-            globals[TAURI] = {};
-            setUserAgent(ua, extra);
-            const { checkBluetoothSupport } = await loadCompatibility();
-            expect(checkBluetoothSupport()).toBe(true);
-            restoreNavigator();
-        }
-    });
-
-    it("falls back to the webview's Web Bluetooth on Tauri desktop", async () => {
-        globals[TAURI] = {};
-        setUserAgent(UA.linux, { platform: "Linux" });
-        const { checkBluetoothSupport } = await loadCompatibility();
-
-        // WebKitGTK exposes no navigator.bluetooth, so nothing claims support.
-        expect(checkBluetoothSupport()).toBe(false);
-
-        stubNavigator("bluetooth", {});
-        expect(checkBluetoothSupport()).toBe(true);
-    });
-});
-
 describe("isNetworkOnlyBrowser", () => {
     // Safari and Firefox: no Web Serial, no Web Bluetooth, no WebUSB, no native shell.
     it("claims a browser with none of serial, Bluetooth or USB", async () => {
@@ -197,12 +169,28 @@ describe("isNetworkOnlyBrowser", () => {
     });
 });
 
-describe("checkSerialSupport", () => {
-    it("reports support inside a Tauri shell, which has a native serial transport", async () => {
+// They report the web API only. A native shell's own transports are the platform registry's
+// concern (platform.test.ts), so a Tauri shell without the API reports false.
+describe.each([
+    ["hasWebSerial", "serial"],
+    ["hasWebBluetooth", "bluetooth"],
+    ["hasWebUsb", "usb"],
+] as const)("%s", (check, api) => {
+    it("is true only when the navigator has the API", async () => {
+        const compatibility = await loadCompatibility();
+
+        stubNavigator(api, undefined);
+        expect(compatibility[check]()).toBe(false);
+
+        stubNavigator(api, {});
+        expect(compatibility[check]()).toBe(true);
+    });
+
+    it("ignores the Tauri shell", async () => {
         globals[TAURI] = {};
-        setUserAgent(UA.linux, { platform: "Linux" });
-        const { checkSerialSupport } = await loadCompatibility();
-        expect(checkSerialSupport()).toBe(true);
+        stubNavigator(api, undefined);
+        const compatibility = await loadCompatibility();
+        expect(compatibility[check]()).toBe(false);
     });
 });
 

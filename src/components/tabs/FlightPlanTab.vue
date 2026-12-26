@@ -8,18 +8,6 @@
             </div>
 
             <div class="flex flex-col gap-[25px]">
-                <!-- Display units (waypoints are always stored in ft / kts) -->
-                <div class="flex items-center justify-end gap-2">
-                    <span>{{ $t("flightPlanUnits") }}</span>
-                    <USelect
-                        :model-value="unitSystem"
-                        :items="unitItems"
-                        :aria-label="$t('flightPlanUnits')"
-                        class="w-56"
-                        @update:model-value="setUnitSystem"
-                    />
-                </div>
-
                 <!-- Top row: Map and Waypoint List (stretch to matching heights) -->
                 <div class="grid grid-cols-1 xl:grid-cols-[1.15fr_1fr] gap-4">
                     <FlightPlanMap />
@@ -89,7 +77,6 @@
 <script setup lang="ts">
 import { useSaving } from "@/composables/useSaving";
 import { ref, computed, onMounted } from "vue";
-import { useTranslation } from "i18next-vue";
 import BaseTab from "./BaseTab.vue";
 import WikiButton from "@/components/elements/WikiButton.vue";
 import Dialog from "@/components/elements/Dialog.vue";
@@ -98,8 +85,8 @@ import WaypointEditor from "./FlightPlan/WaypointEditor.vue";
 import FlightPlanMap from "./FlightPlan/FlightPlanMap.vue";
 import ElevationProfile from "./FlightPlan/ElevationProfile.vue";
 import { useFlightPlan } from "@/composables/useFlightPlan";
-import { useFlightPlanUnits, type FlightPlanUnitSystem } from "@/composables/useFlightPlanUnits";
 import { useConnectionStore } from "@/stores/connection";
+import { useDialogStore } from "@/stores/dialog";
 import { useBuildOptions } from "@/composables/useBuildOptions";
 import { gui_log } from "@/js/gui_log";
 import { i18n } from "@/js/localization";
@@ -107,16 +94,18 @@ import { i18n } from "@/js/localization";
 const { isSaving, runSave } = useSaving();
 
 const { loadFromFC, saveToFC, clearOnFC, clearPlan, loadPlan, waypoints } = useFlightPlan();
-const { t } = useTranslation();
-const { unitSystem, setUnitSystem } = useFlightPlanUnits();
-const unitItems = computed<{ label: string; value: FlightPlanUnitSystem }[]>(() => [
-    { label: t("flightPlanUnitsImperial"), value: "imperial" },
-    { label: t("flightPlanUnitsMetric"), value: "metric" },
-]);
 const connectionStore = useConnectionStore();
 const { hasBuildOption } = useBuildOptions();
 const showClearDialog = ref(false);
-const showLoadPromptDialog = ref(false);
+const dialogStore = useDialogStore();
+// The load prompt waits while a global dialog (the problems report after a connect) is open.
+const loadPromptPending = ref(false);
+const showLoadPromptDialog = computed({
+    get: () => loadPromptPending.value && dialogStore.activeDialog === null,
+    set: (open: boolean) => {
+        loadPromptPending.value = open;
+    },
+});
 
 const isConnected = computed(() => connectionStore.connectionValid);
 const fcHasFlightPlan = computed(() => hasBuildOption("USE_FLIGHT_PLAN"));
@@ -158,11 +147,16 @@ const handleClear = () => {
 };
 
 const confirmClear = async () => {
-    clearPlan();
-    if (canUseFC.value) {
-        await clearOnFC();
-    }
     showClearDialog.value = false;
+    if (canUseFC.value) {
+        const confirmedUids = new Set(waypoints.value.map((wp) => wp.uid));
+        if (!(await runSave(clearOnFC))) {
+            return;
+        }
+        clearPlan(confirmedUids);
+        return;
+    }
+    clearPlan();
 };
 
 const confirmLoadFromFC = async () => {

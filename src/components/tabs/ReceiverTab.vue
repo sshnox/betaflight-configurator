@@ -640,6 +640,7 @@ import UiBox from "../elements/UiBox.vue";
 import SettingRow from "../elements/SettingRow.vue";
 import SettingColumn from "../elements/SettingColumn.vue";
 import { useNavigationStore } from "@/stores/navigation";
+import { registerTabSave } from "@/js/unsaved_changes";
 
 const t = (key: string) => i18n.getMessage(key);
 const fcStore = useFlightControllerStore();
@@ -1278,14 +1279,14 @@ async function loadConfig() {
 }
 
 // Save configuration
-const saveConfig = (withReboot = false) =>
-    runSave(async () => {
-        // Warn before a pick that would take a port from another feature; a cancel here leaves the
-        // save untouched, before anything has been written to the FC.
-        if (!(await confirmPortConflicts())) {
-            return;
-        }
+const saveConfig = async (withReboot = false) => {
+    // Warn before a pick that would take a port from another feature; a cancel here leaves the
+    // save untouched, before anything has been written to the FC, and counts as not saved.
+    if (!(await confirmPortConflicts())) {
+        return false;
+    }
 
+    return runSave(async () => {
         const savedSnapshot = takeSnapshot();
 
         // Update RC_MAP from channel map string
@@ -1337,13 +1338,14 @@ const saveConfig = (withReboot = false) =>
             await saveAndReboot();
         } else {
             await saveToEeprom();
-            gui_log(t("receiverConfigSaved") || "Configuration saved");
         }
 
         markClean(savedSnapshot);
 
         needReboot.value = false;
     });
+};
+registerTabSave(() => saveConfig(needReboot.value));
 
 // Model preview
 function initModelPreview() {

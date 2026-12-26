@@ -22,6 +22,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { serialDevices, vendorIdNames } from "./devices";
 import { useAppInfoStore } from "../../stores/appInfo";
+import { SerialTransport, NO_CAPABILITIES, serialLineOptions, type TransportCapabilities } from "./SerialTransport";
 
 const logHead = "[TAURI SERIAL]";
 
@@ -58,28 +59,39 @@ export interface TauriSerialConnectionInfo {
 }
 
 /**
- * Options `connect` accepts. Everything but `baudRate` is forwarded to the
- * plugin unchanged when present; the flasher sends `parityBit` and `stopBits`
- * for the STM32 bootloader.
+ * Options `connect` accepts. The flasher sends `parityBit` and `stopBits` for the STM32
+ * bootloader.
  */
 export interface TauriSerialConnectOptions {
     baudRate?: number;
-    dataBits?: number | string;
     parityBit?: string;
-    parity?: string;
     stopBits?: number | string;
-    flowControl?: string;
 }
 
 /** The payload of the plugin's `open` command. A type alias, so it satisfies `invoke`'s `InvokeArgs` record. */
 type PluginOpenOptions = {
     path: string;
     baudRate: number;
-    dataBits?: number | string;
-    parity?: string;
-    stopBits?: number | string;
-    flowControl?: string;
+    parity?: "None" | "Odd" | "Even";
+    stopBits?: "One" | "Two";
 };
+
+// The plugin reads its Parity and StopBits enums by their Rust variant names.
+const PLUGIN_PARITY = { none: "None", odd: "Odd", even: "Even" } as const;
+const PLUGIN_STOP_BITS = { 1: "One", 2: "Two" } as const;
+
+/** The payload of the plugin `open` command. Throws an Error for a value that the plugin cannot use. */
+function tauriOpenOptions(path: string, options: TauriSerialConnectOptions): PluginOpenOptions {
+    const openOptions: PluginOpenOptions = { path, baudRate: options.baudRate ?? 115200 };
+    const line = serialLineOptions(options);
+    if (line.parity) {
+        openOptions.parity = PLUGIN_PARITY[line.parity];
+    }
+    if (line.stopBits) {
+        openOptions.stopBits = PLUGIN_STOP_BITS[line.stopBits];
+    }
+    return openOptions;
+}
 
 /** A `PortListEvent` from the plugin's port-list monitor. */
 type PortListEvent =
@@ -215,21 +227,20 @@ function parseId(value: unknown): number | undefined {
  * Used on desktop (Linux/macOS/Windows) when the frontend is wrapped in a
  * Tauri shell. The plugin exposes a stable command interface via `invoke`.
  */
-class TauriSerial extends EventTarget {
-    connected: boolean;
+class TauriSerial extends SerialTransport {
+    readonly capabilities: TransportCapabilities = {
+        ...NO_CAPABILITIES,
+        serialOptions: true,
+        backupSupported: true,
+    };
+
     openRequested: boolean;
     openCanceled: boolean;
     closeRequested: boolean;
     transmitting: boolean;
     connectionInfo: TauriSerialConnectionInfo | null;
 
-    bitrate: number;
-    bytesSent: number;
-    bytesReceived: number;
-    failed: number;
-
     ports: TauriSerialPort[];
-    connectionId: string | null;
 
     isNeedBatchWrite: boolean;
 
@@ -237,29 +248,27 @@ class TauriSerial extends EventTarget {
     portListChannelId: number | null;
     portListChannel: Channel<PortListEvent> | null;
     monitoringDevices: boolean;
+    /** Whether this instance watches for ports coming and going; set at construction. */
+    readonly monitorDevices: boolean;
     portListSubscription: Promise<void> | null;
+    /** A _disconnectIfPortGone enumeration is outstanding. */
+    portCheckInFlight: boolean;
 
-    constructor() {
+    /** @param options.monitorDevices - watch for ports coming and going (default true). */
+    constructor(options: { monitorDevices?: boolean } = {}) {
         super();
 
-        this.connected = false;
+        this.monitorDevices = options.monitorDevices ?? true;
         this.openRequested = false;
         this.openCanceled = false;
         this.closeRequested = false;
         this.transmitting = false;
         this.connectionInfo = null;
 
-        this.bitrate = 0;
-        this.bytesSent = 0;
-        this.bytesReceived = 0;
-        this.failed = 0;
-
         this.ports = [];
-        this.connectionId = null;
 
         this.connect = this.connect.bind(this);
         this.disconnect = this.disconnect.bind(this);
-        this.handleReceiveBytes = this.handleReceiveBytes.bind(this);
 
         // macOS AT32 batch-write workaround flag (driver quirk).
         this.isNeedBatchWrite = false;
@@ -271,6 +280,7 @@ class TauriSerial extends EventTarget {
         this.portListChannel = null;
         this.monitoringDevices = false;
         this.portListSubscription = null;
+        this.portCheckInFlight = false;
 
         // Fire-and-forget init; wrapped in a sync helper so the constructor
         // body contains no async operation (Sonar S7059). The promise
@@ -282,15 +292,6 @@ class TauriSerial extends EventTarget {
         this.loadDevices()
             .then(() => this.startDeviceMonitoring())
             .catch((error) => console.error(`${logHead} Bootstrap failed:`, error));
-    }
-
-    handleReceiveBytes(info: Event): void {
-        // Registered only for this transport's own "receive" events, which carry the bytes.
-        this.bytesReceived += (info as CustomEvent<Uint8Array>).detail.byteLength;
-    }
-
-    getConnectedDevice(): string | null {
-        return this.connectionId;
     }
 
     handleFatalSerialError(): void {
@@ -312,7 +313,7 @@ class TauriSerial extends EventTarget {
      * JavaScript thread between events.
      */
     async startDeviceMonitoring(): Promise<void> {
-        if (this.monitoringDevices) {
+        if (this.monitoringDevices || !this.monitorDevices) {
             return;
         }
 
@@ -493,6 +494,45 @@ class TauriSerial extends EventTarget {
         }
     }
 
+    /**
+     * Disconnect when a read or write error the plugin could not classify turns
+     * out to mean the device is gone.
+     *
+     * The plugin only reports a `disconnect` for the read errors it recognises
+     * (broken pipe, not connected, connection reset/aborted, EOF), and the write
+     * path only for the messages isBrokenPipeError and isPortGoneError match. On
+     * Windows a USB CDC device that left the bus, e.g. one that rebooted into its
+     * DFU bootloader, can fail with errors outside both sets ("Access is denied",
+     * "The device does not recognize the command"). Those arrive as a plain
+     * `error` or a failed write, the port stays open, and the MSP watchdog
+     * eventually reports a live board as unresponsive (#5862).
+     *
+     * Rather than guess at OS error codes, ask enumeration: a port that is no
+     * longer listed is gone, whatever the error said. One check runs at a time;
+     * the plugin throttles read errors to one a second, and MSP writes are
+     * sequential, so this does not pile up.
+     */
+    private async _disconnectIfPortGone(): Promise<void> {
+        const path = this.connectionId;
+        const session = this.connectionInfo;
+        if (!this.connected || !path || this.portCheckInFlight) {
+            return;
+        }
+
+        this.portCheckInFlight = true;
+        try {
+            const present = await this._portExists(path);
+            // A disconnect, or a disconnect and reconnect, during the check means
+            // the answer is about a session that no longer exists.
+            if (!present && this.connected && this.connectionInfo === session) {
+                console.warn(`${logHead} Port ${path} is no longer listed, treating the error as a disconnect`);
+                this.handleFatalSerialError();
+            }
+        } finally {
+            this.portCheckInFlight = false;
+        }
+    }
+
     getDisplayName(path: string, vendorId: number | undefined, productId: number | undefined): string {
         if (vendorId && productId) {
             const vendorName = vendorIdNames[vendorId] || `VID:${vendorId} PID:${productId}`;
@@ -501,10 +541,7 @@ class TauriSerial extends EventTarget {
         return path;
     }
 
-    async connect(
-        path: string,
-        { baudRate = 115200, dataBits, parityBit, parity, stopBits, flowControl }: TauriSerialConnectOptions = {},
-    ): Promise<boolean> {
+    async connect(path: string, options: TauriSerialConnectOptions = {}): Promise<boolean> {
         if (this.openRequested) {
             console.log(`${logHead} Connection already requested`);
             return false;
@@ -523,21 +560,8 @@ class TauriSerial extends EventTarget {
         }
 
         try {
-            const openOptions: PluginOpenOptions = { path, baudRate };
-            // Forward optional serial settings when callers supply them (e.g.
-            // the flasher uses parity / stopBits for STM32 bootloader comms).
-            if (dataBits != null) {
-                openOptions.dataBits = dataBits;
-            }
-            if (parityBit != null || parity != null) {
-                openOptions.parity = parityBit ?? parity;
-            }
-            if (stopBits != null) {
-                openOptions.stopBits = stopBits;
-            }
-            if (flowControl != null) {
-                openOptions.flowControl = flowControl;
-            }
+            const openOptions = tauriOpenOptions(path, options);
+            const { baudRate } = openOptions;
 
             console.log(`${logHead} Opening port ${path} at ${baudRate} baud`);
 
@@ -569,10 +593,9 @@ class TauriSerial extends EventTarget {
                 console.log(`${logHead} Enabling batch write mode for AT32 on macOS`);
             }
 
-            this.addEventListener("receive", this.handleReceiveBytes);
-
             // Enumeration has no job while a port is open. Loss of the device is
-            // noticed by the read and write paths instead, which is quicker.
+            // noticed by the read and write paths instead, which is quicker (see
+            // _disconnectIfPortGone for the errors they cannot classify).
             await this.stopDeviceMonitoring();
 
             // Nothing reads the port without the watch, so a failure here is a
@@ -616,7 +639,6 @@ class TauriSerial extends EventTarget {
      * @param path - The port to close again.
      */
     private async _abortConnect(path: string): Promise<false> {
-        this.removeEventListener("receive", this.handleReceiveBytes);
         this.connected = false;
         this.connectionId = null;
         this.connectionInfo = null;
@@ -704,7 +726,7 @@ class TauriSerial extends EventTarget {
 
         switch (event?.kind) {
             case "data":
-                this.dispatchEvent(new CustomEvent("receive", { detail: new Uint8Array(event.data) }));
+                this.emitReceive(new Uint8Array(event.data));
                 break;
             case "disconnect":
                 console.error(`${logHead} Port ${this.connectionId} disconnected: ${event.reason}`);
@@ -712,6 +734,7 @@ class TauriSerial extends EventTarget {
                 break;
             case "error":
                 console.warn(`${logHead} Read error on ${this.connectionId}: ${event.message}`);
+                void this._disconnectIfPortGone();
                 break;
             default:
                 console.warn(`${logHead} Unknown serial event:`, event);
@@ -792,6 +815,8 @@ class TauriSerial extends EventTarget {
             this.transmitting = false;
             if (isBrokenPipeError(error) || isPortGoneError(error)) {
                 this.handleFatalSerialError();
+            } else {
+                await this._disconnectIfPortGone();
             }
             const res = { bytesSent: 0 };
             callback?.(res);
@@ -799,7 +824,7 @@ class TauriSerial extends EventTarget {
         }
     }
 
-    async disconnect(): Promise<boolean> {
+    protected async closeLink(): Promise<boolean> {
         // If an open is in flight (still awaiting the plugin), signal
         // cancellation so the connect() coroutine aborts after its current
         // await and closes the port it just opened — rather than letting it
@@ -824,8 +849,6 @@ class TauriSerial extends EventTarget {
         this.transmitting = false;
 
         try {
-            this.removeEventListener("receive", this.handleReceiveBytes);
-
             await this._stopWatch();
 
             if (this.connectionId) {

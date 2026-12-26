@@ -21,7 +21,14 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
+
+vi.mock("../../src/js/connection_session", () => ({
+    reinitializeConnection: vi.fn(),
+    endSessionForModeReboot: vi.fn(),
+}));
+
 import { useCli } from "../../src/composables/useCli";
+import { endSessionForModeReboot, reinitializeConnection } from "../../src/js/connection_session";
 import CliAutoComplete from "../../src/js/CliAutoComplete";
 import FileSystem from "../../src/js/FileSystem";
 import { serial } from "../../src/js/serial";
@@ -170,6 +177,23 @@ describe("useCli", () => {
 
             expect(sentText(send)).toBe("feat\t");
             expect(cli.state.commandInput).toBe("");
+        });
+
+        it("after a native Tab, shows the FC's completed line in the input and sends only the rest", () => {
+            vi.spyOn(CliAutoComplete, "isEnabled").mockReturnValue(false);
+            vi.spyOn(CliAutoComplete, "isBuilding").mockReturnValue(false);
+            const send = vi.spyOn(serial, "send").mockResolvedValue({ bytesSent: 0 });
+            useConnectionStore().cliValid = true;
+            const cli = useCli();
+            cli.state.commandInput = "set gyro_lpf1_st";
+
+            cli.handleCommandKeyDown(key("Tab"));
+            cli.read(new TextEncoder().encode("# set gyro_lpf1_static_hz"));
+            expect(cli.state.commandInput).toBe("set gyro_lpf1_static_hz");
+
+            cli.state.commandInput += " = 250";
+            cli.handleCommandKeyDown(key(ENTER));
+            expect(sentText(send, 1)).toBe(" = 250\n");
         });
 
         it("holds Enter while the autocomplete cache is building", () => {
@@ -336,6 +360,58 @@ describe("useCli", () => {
             expect(sentText(send, 1)).toBe("save\n");
         });
 
+        it("reconciles the first pasted line with what the FC already holds in its line buffer", () => {
+            useConnectionStore().cliValid = true;
+            // A native Tab completion left a partial command in the FC's line buffer.
+            cli.read(new TextEncoder().encode("# set gyro_"));
+            submit("feature -GPS\nsave");
+            expect(sentText(send)).toBe(`${String.fromCodePoint(127).repeat(9)}feature -GPS\n`);
+            complete(0);
+            vi.advanceTimersByTime(cli.state.lineDelayMs);
+            expect(sentText(send, 1)).toBe("save\n");
+        });
+
+        it("reconciles a native Tab completion after an earlier command, even right after the FC's reply", () => {
+            vi.spyOn(CliAutoComplete, "isEnabled").mockReturnValue(false);
+            useConnectionStore().cliValid = true;
+            submit("status");
+            complete(0);
+            cli.read(new TextEncoder().encode("status\r\nok\r\n# "));
+
+            cli.state.commandInput = "set gyro_lpf1_st";
+            cli.handleCommandKeyDown(key("Tab"));
+            expect(sentText(send, 1)).toBe("set gyro_lpf1_st\t");
+            cli.read(new TextEncoder().encode("set gyro_lpf1_static_hz"));
+            expect(cli.state.commandInput).toBe("set gyro_lpf1_static_hz");
+
+            cli.state.commandInput += " = 250";
+            cli.handleCommandKeyDown(key(ENTER));
+            expect(sentText(send, 2)).toBe(" = 250\n");
+        });
+
+        it("picks the profile delay from the command, not from the reconciled text", () => {
+            useConnectionStore().cliValid = true;
+            cli.read(new TextEncoder().encode("# pro"));
+            submit("profile 1\nstatus");
+            expect(sentText(send)).toBe("file 1\n");
+            complete(0);
+            vi.advanceTimersByTime(cli.state.lineDelayMs);
+            expect(send).toHaveBeenCalledTimes(1);
+            vi.advanceTimersByTime(cli.state.profileSwitchDelayMs - cli.state.lineDelayMs);
+            expect(sentText(send, 1)).toBe("status\n");
+        });
+
+        it("sends a submission queued behind an in-flight write verbatim, not against that write's echo", () => {
+            useConnectionStore().cliValid = true;
+            submit("feature RX_SERIAL");
+            // The FC is echoing the line still being written; that is not a line being edited.
+            cli.read(new TextEncoder().encode("# feature "));
+            submit("feature GPS\nsave");
+            expect(send).toHaveBeenCalledTimes(1);
+            complete(0);
+            expect(sentText(send, 1)).toBe("feature GPS\n");
+        });
+
         it("applies the ordinary delay before a profile and the profile delay after its completion", () => {
             submit("status\nprofile 1\nversion");
             complete(0);
@@ -412,6 +488,75 @@ describe("useCli", () => {
             complete(1);
             vi.advanceTimersByTime(1000);
             expect(send).toHaveBeenCalledTimes(2);
+        });
+    });
+
+    // The FC ends the reply of a command that reboots it with a "Rebooting" line.
+    describe("a command that reboots the FC", () => {
+        let cli: ReturnType<typeof useCli>;
+
+        beforeEach(() => {
+            vi.useFakeTimers();
+            vi.spyOn(serial, "send").mockResolvedValue({ bytesSent: 1 });
+            vi.spyOn(CliAutoComplete, "isBuilding").mockReturnValue(false);
+            vi.mocked(reinitializeConnection).mockClear();
+            vi.mocked(endSessionForModeReboot).mockClear();
+            useConnectionStore().cliValid = true;
+            cli = useCli();
+        });
+
+        afterEach(() => {
+            killAllTimeouts();
+            vi.clearAllTimers();
+            vi.useRealTimers();
+        });
+
+        function rebootAfter(command: string) {
+            cli.state.commandInput = command;
+            cli.handleCommandKeyDown(key(ENTER));
+            cli.read({ data: new TextEncoder().encode("\r\nRebooting").buffer });
+        }
+
+        it("reconnects after save", () => {
+            rebootAfter("save");
+
+            expect(reinitializeConnection).toHaveBeenCalledOnce();
+            expect(endSessionForModeReboot).not.toHaveBeenCalled();
+        });
+
+        it.each(["bl", "bl flash", "msc"])("ends the session with no reconnect after %s", (command) => {
+            rebootAfter(command);
+
+            expect(endSessionForModeReboot).toHaveBeenCalledOnce();
+            expect(reinitializeConnection).not.toHaveBeenCalled();
+        });
+
+        // A pasted "bl" ends with a blank line, and more lines can follow it.
+        it.each(["bl\n", "bl\nstatus\n"])("sends nothing after bl in a paste of %j", (paste) => {
+            const send = vi.mocked(serial.send);
+            cli.state.commandInput = paste;
+            cli.handleCommandKeyDown(key(ENTER));
+            send.mock.calls[0][1]?.({ bytesSent: 1 });
+            vi.advanceTimersByTime(10000);
+
+            expect(send).toHaveBeenCalledOnce();
+            cli.read({ data: new TextEncoder().encode("\r\nRebooting").buffer });
+            expect(endSessionForModeReboot).toHaveBeenCalledOnce();
+            expect(reinitializeConnection).not.toHaveBeenCalled();
+        });
+
+        it("keeps bl as the command after the user sends a blank line", () => {
+            const send = vi.mocked(serial.send);
+            cli.state.commandInput = "bl";
+            cli.handleCommandKeyDown(key(ENTER));
+            send.mock.calls[0][1]?.({ bytesSent: 1 });
+            cli.state.commandInput = "";
+            cli.handleCommandKeyDown(key(ENTER));
+            expect(send).toHaveBeenCalledTimes(2);
+            cli.read({ data: new TextEncoder().encode("\r\nRebooting").buffer });
+
+            expect(endSessionForModeReboot).toHaveBeenCalledOnce();
+            expect(reinitializeConnection).not.toHaveBeenCalled();
         });
     });
 

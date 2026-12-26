@@ -1,9 +1,10 @@
+mod dfu;
 mod mdns;
 mod tcp;
 
-// Native BLE covers macOS, whose webview (WKWebView) has no Web Bluetooth. Linux and Windows
-// keep the webview's own Web Bluetooth, which also keeps btleplug's libdbus/WinRT paths out of
-// their builds and CI.
+// Native BLE covers macOS, whose webview (WKWebView) has no Web Bluetooth. Windows keeps
+// WebView2's Web Bluetooth. Linux has none, because WebKitGTK has no Web Bluetooth. Leaving it out
+// also keeps btleplug's libdbus/WinRT paths out of the Linux and Windows builds and CI.
 #[cfg(target_os = "macos")]
 mod ble;
 
@@ -89,6 +90,15 @@ pub fn run() {
             tcp::tcp_send,
             tcp::tcp_disconnect,
             mdns::mdns_browse,
+            dfu::dfu_list_devices,
+            dfu::dfu_open,
+            dfu::dfu_claim_interface,
+            dfu::dfu_select_alternate_interface,
+            dfu::dfu_release_interface,
+            dfu::dfu_close,
+            dfu::dfu_reset,
+            dfu::dfu_control_transfer_in,
+            dfu::dfu_control_transfer_out,
             ble::ble_scan,
             ble::ble_connect,
             ble::ble_send,
@@ -99,7 +109,16 @@ pub fn run() {
         tcp::tcp_connect,
         tcp::tcp_send,
         tcp::tcp_disconnect,
-        mdns::mdns_browse
+        mdns::mdns_browse,
+        dfu::dfu_list_devices,
+        dfu::dfu_open,
+        dfu::dfu_claim_interface,
+        dfu::dfu_select_alternate_interface,
+        dfu::dfu_release_interface,
+        dfu::dfu_close,
+        dfu::dfu_reset,
+        dfu::dfu_control_transfer_in,
+        dfu::dfu_control_transfer_out
     ]);
 
     builder

@@ -44,12 +44,21 @@ import NotificationManager from "../utils/notifications";
 import { get as getConfig } from "../ConfigStorage";
 import { getOS } from "../utils/checkCompatibility";
 import WebUsbDfuTransport from "./WebUsbDfuTransport";
-import { useConnectionStore } from "../../stores/connection";
+import type { Lease } from "../connection_manager";
 import type { ParsedHex } from "../workers/hex_parser";
 import type { UsbInterfaceDescriptor } from "./UsbDfuDescriptors";
 
 // Error constant used when an already-authorized DFU device isn't found
 export const DFU_AUTH_REQUIRED = "DFU_AUTH_REQUIRED";
+
+/**
+ * Pause before reading the option bytes, in milliseconds. The UM324xF ROM boot loader
+ * (BF_UM3241F_V01) never answers an option-bytes UPLOAD sent straight after the GETSTATUS
+ * that follows ABORT, and stays wedged until it is power cycled; 10 ms later the read
+ * succeeds. Flash reads need no such pause. WebUSB's own latency happened to cover it;
+ * the native Tauri transport is fast enough to hit it. Paid once per flash.
+ */
+const OPTION_BYTES_SETTLE_MS = 10;
 
 export class DFUAuthRequiredError extends Error {
     readonly code = DFU_AUTH_REQUIRED;
@@ -107,9 +116,8 @@ export interface DfuTransport extends EventTarget {
     getDevices(): Promise<DfuPort[]>;
     requestPermission(): Promise<DfuPort | null>;
     waitForDfuDevice(timeout: number, interval: number): Promise<DfuPort | null>;
-    /** Path of the open device, or null when none is open. */
-    getConnectedDevice(): string | null;
-    open(devicePort: DfuPort): Promise<void>;
+    /** Opens the first device with this path in a fresh enumeration. Rejects when no device has the path. */
+    open(path: string): Promise<void>;
     close(): Promise<void>;
     claimInterface(interfaceNumber: number): Promise<void>;
     /** SET_INTERFACE: selects the memory of a DfuSe device with one alternate setting per memory. */
@@ -200,12 +208,14 @@ export interface DfuConnectOptions {
     flashProgress?(progress: number): unknown;
     flashMessageTypes?: Partial<Record<FlashMessageType, string>>;
     resetFlashingState?(): void;
+    /** The operation lease of the flash or of the DFU exit. The DFU protocol releases it when it ends. */
+    lease?: Lease | null;
 }
 
 /** connect()'s options, normalised. */
 interface DfuFlashOptions extends Pick<
     DfuConnectOptions,
-    "flashingMessage" | "flashProgress" | "flashMessageTypes" | "resetFlashingState"
+    "flashingMessage" | "flashProgress" | "flashMessageTypes" | "resetFlashingState" | "lease"
 > {
     erase_chip: boolean;
     exitDfu: boolean;
@@ -232,7 +242,7 @@ export class UsbDfuProtocol extends EventTarget {
     options?: DfuFlashOptions;
     progressWeights?: ProgressWeights;
     upload_time_start?: number;
-    connectedDevice?: DfuPort;
+    connectedPath?: string;
 
     readonly request = {
         DETACH: 0x00, // OUT, Requests the device to leave DFU mode and enter the application.
@@ -306,12 +316,6 @@ export class UsbDfuProtocol extends EventTarget {
         });
     }
 
-    // Backward-compatible getter: device_handler.ts checks dfuProtocol.usbDevice
-    // to determine if a DFU device is currently connected.
-    get usbDevice(): true | null {
-        return this.transport.getConnectedDevice() ? true : null;
-    }
-
     getDevices(): Promise<DfuPort[]> {
         return this.transport.getDevices();
     }
@@ -341,19 +345,21 @@ export class UsbDfuProtocol extends EventTarget {
         throw new DFUAuthRequiredError();
     }
 
-    getConnectedDevice(): string | null {
-        return this.transport.getConnectedDevice();
-    }
-
     async connect(
         devicePath: string,
         hex: ParsedHex | null,
         options?: DfuConnectOptions,
         callback?: () => void,
     ): Promise<void> {
-        const connectionStore = useConnectionStore();
         if (this._connecting) {
             console.warn(`${this.logHead} Connect already in progress, ignoring duplicate call`);
+            // This request ends here. End its lease, unless it is the lease of the session in
+            // progress (the same flash asked twice). The session in progress keeps its own
+            // options and its lease.
+            if (options?.lease && options.lease !== this.options?.lease) {
+                options.lease.release();
+            }
+            options?.resetFlashingState?.();
             return;
         }
         this._connecting = true;
@@ -369,6 +375,7 @@ export class UsbDfuProtocol extends EventTarget {
             flashProgress: options?.flashProgress,
             flashMessageTypes: options?.flashMessageTypes,
             resetFlashingState: options?.resetFlashingState,
+            lease: options?.lease,
         };
 
         if (options?.exitDfu) {
@@ -406,13 +413,13 @@ export class UsbDfuProtocol extends EventTarget {
             console.error(`${this.logHead} Device not found: ${devicePath}`);
             this.reportOpenFailure();
             this._connecting = false;
-            connectionStore.connectLock = false;
+            this.options?.lease?.release();
             this.options?.resetFlashingState?.();
             this.callback?.();
             return;
         }
 
-        this.connectedDevice = deviceFound;
+        this.connectedPath = deviceFound.path;
         return this.openDevice();
     }
 
@@ -426,8 +433,13 @@ export class UsbDfuProtocol extends EventTarget {
 
     openDevice(): void {
         this.transport
-            .open(this.connectedDevice!)
+            .open(this.connectedPath!)
             .then(() => {
+                // Discovery keeps the selection on the open device through the lease. The lease
+                // ends before the device closes (cleanup()), so nothing clears this.
+                if (this.options?.lease) {
+                    this.options.lease.linkAddress = { type: "usb", id: this.connectedPath! };
+                }
                 void this.claimInterface(0);
             })
             .catch((error: unknown) => {
@@ -1199,7 +1211,9 @@ export class UsbDfuProtocol extends EventTarget {
             this.clearStatus(() => this.unprotect());
         } else if (loadAddressResponse[4] === this.state.dfuDNLOAD_IDLE) {
             console.log(`${this.logHead} Address load for option bytes sector succeeded.`);
-            this.clearStatus(() => this.readOptionBytes(optionBytes));
+            this.clearStatus(() => {
+                setTimeout(() => this.readOptionBytes(optionBytes), OPTION_BYTES_SETTLE_MS);
+            });
         } else {
             gui_log(i18n.getMessage("stm32AddressLoadUnknown"));
             this.cleanup();
@@ -1283,6 +1297,9 @@ export class UsbDfuProtocol extends EventTarget {
 
             this.flashingMessage(messageUnprotectUnplug, this.options?.flashMessageTypes?.ACTION);
             this.flashProgress(0);
+            // The flash ends here. Release the lease so that the user can connect again.
+            // Use succeeded = true: a flasher reset would replace the unplug message.
+            this.cleanup(true);
         } else {
             // unprotecting the flight controller did not work. It did not reboot.
             console.log(`${this.logHead} Failed to execute unprotect memory command`);
@@ -1647,11 +1664,11 @@ export class UsbDfuProtocol extends EventTarget {
     }
 
     cleanup(succeeded = false): void {
-        const connectionStore = useConnectionStore();
         this._connecting = false;
         this.releaseInterface(0);
 
-        connectionStore.connectLock = false;
+        // The DFU flash ends here.
+        this.options?.lease?.release();
 
         if (!succeeded) {
             this.options?.resetFlashingState?.();
